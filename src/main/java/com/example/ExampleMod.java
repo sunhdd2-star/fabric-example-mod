@@ -1,6 +1,10 @@
 package com.example;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.commands.CommandSource;
@@ -22,6 +26,13 @@ import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
 /** AI Buddy - ผู้ช่วยพูดไทย (Fabric 1.21.11, Mojang mappings). พิมพ์แชทขึ้นต้นด้วย "บอท" */
@@ -102,6 +113,7 @@ public class ExampleMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
+        ensureCfg();
         ServerMessageEvents.CHAT_MESSAGE.register((msg, sender, params) -> {
             String t = msg.signedContent().trim();
             if (t.startsWith("บอท")) {
@@ -165,6 +177,104 @@ public class ExampleMod implements ModInitializer {
         }
     }
 
+
+    // ---------- Gemini (ตัวเลือก: ต้องใส่ API key ใน config/aibuddy.txt) ----------
+    static final HttpClient HTTP = HttpClient.newHttpClient();
+
+    static Path cfgPath() {
+        return FabricLoader.getInstance().getConfigDir().resolve("aibuddy.txt");
+    }
+
+    static void ensureCfg() {
+        try {
+            Path f = cfgPath();
+            if (!Files.exists(f)) {
+                Files.writeString(f, "ใส่_API_KEY_ตรงนี้\ngemini-2.5-flash-lite\n", StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            LOGGER.warn("สร้างไฟล์ตั้งค่าไม่ได้", e);
+        }
+    }
+
+    /** คืน [key, model] หรือ null ถ้ายังไม่ได้ใส่ key */
+    static String[] loadCfg() {
+        try {
+            List<String> lines = Files.readAllLines(cfgPath(), StandardCharsets.UTF_8);
+            if (lines.isEmpty()) return null;
+            String key = lines.get(0).trim();
+            if (key.isEmpty() || key.startsWith("ใส่_")) return null;
+            String model = lines.size() > 1 && !lines.get(1).trim().isEmpty()
+                    ? lines.get(1).trim() : "gemini-2.5-flash-lite";
+            return new String[]{key, model};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static void askGemini(ServerPlayer p, String text) {
+        MinecraftServer s = ((ServerLevel) p.level()).getServer();
+        String[] cfg = loadCfg();
+        if (cfg == null) {
+            say(p, "ยังไม่ได้ใส่ API key ในไฟล์ config/aibuddy.txt (บรรทัดแรกคือ key)");
+            return;
+        }
+        try {
+            String sys = "คุณคือผู้ช่วยในเกม Minecraft ตอบภาษาไทย สั้นๆ ไม่เกิน 3 ประโยค ไม่ใช้ markdown";
+            JsonObject body = new JsonObject();
+            JsonObject si = new JsonObject();
+            JsonArray sp = new JsonArray();
+            JsonObject spt = new JsonObject();
+            spt.addProperty("text", sys);
+            sp.add(spt);
+            si.add("parts", sp);
+            body.add("system_instruction", si);
+            JsonArray contents = new JsonArray();
+            JsonObject c = new JsonObject();
+            c.addProperty("role", "user");
+            JsonArray parts = new JsonArray();
+            JsonObject pt = new JsonObject();
+            pt.addProperty("text", text);
+            parts.add(pt);
+            c.add("parts", parts);
+            contents.add(c);
+            body.add("contents", contents);
+
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create("https://generativelanguage.googleapis.com/v1beta/models/"
+                            + cfg[1] + ":generateContent"))
+                    .header("Content-Type", "application/json")
+                    .header("x-goog-api-key", cfg[0])
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
+                    .build();
+            say(p, "กำลังคิด...");
+            HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                    .thenAccept(r -> {
+                        String out;
+                        try {
+                            JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
+                            if (r.statusCode() != 200) {
+                                String m = o.has("error") ? o.getAsJsonObject("error").get("message").getAsString() : r.body();
+                                out = "Gemini error " + r.statusCode() + ": " + (m.length() > 160 ? m.substring(0, 160) : m);
+                            } else {
+                                out = o.getAsJsonArray("candidates").get(0).getAsJsonObject()
+                                        .getAsJsonObject("content").getAsJsonArray("parts").get(0)
+                                        .getAsJsonObject().get("text").getAsString().trim().replace("\n", " ");
+                            }
+                        } catch (Exception e) {
+                            out = "อ่านคำตอบไม่ได้: " + e.getMessage();
+                        }
+                        final String msg = out;
+                        s.execute(() -> say(p, msg));
+                    })
+                    .exceptionally(e -> {
+                        s.execute(() -> say(p, "ต่อเน็ตไม่ได้: " + e.getMessage()));
+                        return null;
+                    });
+        } catch (Exception e) {
+            say(p, "เกิดข้อผิดพลาด: " + e.getMessage());
+        }
+    }
+
     // ---------- คำสั่งแชท ----------
     static void say(ServerPlayer p, String t) {
         p.sendSystemMessage(Component.literal("[AI] " + t));
@@ -193,6 +303,8 @@ public class ExampleMod implements ModInitializer {
         ServerLevel lv = (ServerLevel) p.level();
         String name = p.getName().getString();
         String low = t.toLowerCase(Locale.ROOT);
+
+        if (t.startsWith("ถาม")) { askGemini(p, t.substring(3).trim()); return; }
 
         if (t.isEmpty() || has(t, "ช่วยอะไร", "คำสั่ง", "เมนู", "help")) {
             say(p, "พิมพ์ 'บอท ...' เช่น: มา | หา เพชร | หา ป้อมนรก | หา ปีก | เก็บของ | ขอ เพชร 5 | "
@@ -279,6 +391,7 @@ public class ExampleMod implements ModInitializer {
             findBlock(p, lv, kw);
             return;
         }
+        if (loadCfg() != null) { askGemini(p, t); return; }
         say(p, "ยังไม่เข้าใจคำว่า \"" + t + "\" พิมพ์ 'บอท คำสั่ง' ดูสิ่งที่ทำได้");
     }
 
@@ -303,4 +416,4 @@ public class ExampleMod implements ModInitializer {
         if (b != null) b.getNavigation().moveTo(best.getX() + 0.5, best.getY(), best.getZ() + 0.5, 1.2);
     }
 			}
-
+			

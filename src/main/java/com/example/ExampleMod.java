@@ -17,12 +17,22 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.*;
 
 /** AI Buddy - ผู้ช่วยพูดไทย (Fabric 1.21.11, Mojang mappings). พิมพ์แชทขึ้นต้นด้วย "บอท" */
 public class ExampleMod implements ModInitializer {
+
+    public static final String MOD_ID = "modid";
+    public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+
+    public static Identifier id(String path) {
+        return Identifier.fromNamespaceAndPath(MOD_ID, path);
+    }
 
     static final boolean ALLOW_GIVE = true; // เปิด/ปิดคำสั่ง "บอท ขอ ..." (สร้างของให้)
     static final Map<UUID, UUID> BUDDY = new HashMap<>();
@@ -293,5 +303,4 @@ public class ExampleMod implements ModInitializer {
         if (b != null) b.getNavigation().moveTo(best.getX() + 0.5, best.getY(), best.getZ() + 0.5, 1.2);
     }
 			}
-
 
